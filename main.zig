@@ -27,6 +27,7 @@ const Args = struct {
     voice: []const u8 = "US male voice",
     @"max-tokens": u32 = 0,
     seqlen: u32 = 2048,
+    seed: u32 = 42,
     backend: ?attention.Backend = null,
 
     const Mode = enum { stt, tts };
@@ -44,6 +45,7 @@ const Args = struct {
         \\   --voice=<string>      Voice for TTS (default: "US male voice")
         \\   --max-tokens=<n>      Max generation tokens (default: 512 for STT, 2048 for TTS)
         \\   --seqlen=<n>          Backbone sequence length (default: 2048)
+        \\   --seed=<n>            RNG seed for sampling (default: 42)
         \\   --backend=<text>      Attention backend ([vanilla, cuda_fa2, cuda_fa3], default: auto)
         \\
     ;
@@ -112,6 +114,7 @@ pub fn main(init: std.process.Init) !void {
         platform,
         args.model,
         args.seqlen,
+        args.seed,
         args.backend,
     );
     defer model.deinit();
