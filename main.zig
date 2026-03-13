@@ -106,7 +106,7 @@ pub fn main(init: std.process.Init) !void {
     // 5. Initialize model (frontloaded — all weights + kernels compiled here).
     const model = try allocator.create(model_mod.Model);
     defer allocator.destroy(model);
-    model.* = try model_mod.Model.init(
+    try model.init(
         allocator,
         io,
         platform,

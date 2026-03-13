@@ -8,9 +8,11 @@
 ///
 /// Frontloading strategy:
 ///   All weights are loaded upfront (including detokenizer from separate safetensors).
-///   All size-independent kernels are compiled concurrently at init.
-///   The conformer and detokenizer are compiled for fixed max sizes at init,
-///   avoiding any compilation during pipeline execution.
+///   Size-independent kernels (backbone, embed, lm_head, depthformer, audio_emb)
+///   are compiled sequentially at init (concurrent compilation via io.concurrent
+///   causes segfaults on CUDA when results are stored in heap-allocated structs).
+///   The conformer and detokenizer are compiled lazily in the pipeline for the
+///   actual input size.
 
 const std = @import("std");
 
@@ -47,10 +49,6 @@ pub const Model = struct {
     df_exe: zml.Exe,
     audio_emb_exe: zml.Exe,
 
-    // Size-dependent kernels (pre-compiled for max sizes at init).
-    conformer_exe: zml.Exe,
-    detok_exe: zml.Exe,
-
     // Weight buffers (all loaded at init, including detokenizer).
     weights: LoadedWeights,
     detok_weights: zml.Bufferized(detokenizer_mod.Detokenizer),
@@ -60,10 +58,6 @@ pub const Model = struct {
     attn_meta: zml.Bufferized(attention.Metadata),
     rng: zml.Bufferized(zml.Tensor.Rng),
 
-    // Detokenizer runtime state (pre-allocated for max size).
-    detok_cache_template: backbone_mod.Cache,
-    detok_attn_meta_template: attention.Metadata,
-
     // Config + tools.
     config: cfg.AudioConfig,
     seqlen: u32,
@@ -72,14 +66,18 @@ pub const Model = struct {
     // For cleanup.
     allocator: std.mem.Allocator,
 
+    /// Initialize in-place. `self` must point to pre-allocated memory (e.g. via
+    /// `allocator.create(Model)`). Fields are written directly to the destination
+    /// to avoid copying zml.Exe and Bufferized types which are not safely movable.
     pub fn init(
+        self: *Model,
         allocator: std.mem.Allocator,
         io: std.Io,
         platform: *zml.Platform,
         model_path: []const u8,
         seqlen: u32,
         backend: ?attention.Backend,
-    ) !Model {
+    ) !void {
         // --- VFS and repo resolution ---
         const repo = try zml.safetensors.resolveModelRepo(io, model_path);
 
@@ -96,12 +94,12 @@ pub const Model = struct {
         var store: zml.io.TensorStore = .fromRegistry(allocator, &registry);
         defer store.deinit();
 
-        var lfm_backbone = backbone_mod.Backbone.init(allocator, store.view().withPrefix("lfm"), config.lfm);
-        const embed_tokens = layers.TokenEmbedding.init(store.view().withPrefix("lfm").withPrefix("embed_tokens"));
-        const lm_head = layers.LmHead.init(store.view().withPrefix("lfm"), config.lfm);
-        const audio_embedding = layers.AudioEmbedding.init(store.view().withPrefix("audio_embedding"), config.lfm);
-        var df = depthformer_mod.Depthformer.init(allocator, store.view(), config);
-        var conformer = conformer_mod.ConformerEncoder.init(allocator, store.view(), config);
+        self.backbone = backbone_mod.Backbone.init(allocator, store.view().withPrefix("lfm"), config.lfm);
+        self.embed_tokens = layers.TokenEmbedding.init(store.view().withPrefix("lfm").withPrefix("embed_tokens"));
+        self.lm_head = layers.LmHead.init(store.view().withPrefix("lfm"), config.lfm);
+        self.audio_embedding = layers.AudioEmbedding.init(store.view().withPrefix("audio_embedding"), config.lfm);
+        self.depthformer = depthformer_mod.Depthformer.init(allocator, store.view(), config);
+        self.conformer = conformer_mod.ConformerEncoder.init(allocator, store.view(), config);
 
         // --- Load detokenizer from separate safetensors ---
         const detok_path = try std.fmt.allocPrint(allocator, "{s}/detokenizer.safetensors", .{model_path});
@@ -110,7 +108,7 @@ pub const Model = struct {
         defer detok_registry.deinit();
         var detok_store: zml.io.TensorStore = .fromRegistry(allocator, &detok_registry);
         defer detok_store.deinit();
-        var detok = detokenizer_mod.Detokenizer.init(allocator, detok_store.view());
+        self.detokenizer = detokenizer_mod.Detokenizer.init(allocator, detok_store.view());
 
         // --- Select attention backend ---
         const attention_backend = backend orelse b: {
@@ -127,7 +125,7 @@ pub const Model = struct {
         errdefer progress.end();
 
         const compilation_opts = CompilationOptions.init(
-            lfm_backbone,
+            self.backbone,
             config.lfm,
             seqlen,
             attention_backend,
@@ -135,139 +133,40 @@ pub const Model = struct {
             &.{sharding},
         );
 
-        // Launch all compilations + weight loading concurrently.
-        var prefill_fut = try io.concurrent(compileBackbone, .{
-            allocator, io, platform, lfm_backbone, compilation_opts, seqlen, true, &progress,
-        });
-        defer if (prefill_fut.cancel(io)) |exe| exe.deinit() else |_| {};
+        // Compile all kernels and load weights sequentially.
+        // Concurrent compilation/loading via io.concurrent causes segfaults on
+        // CUDA with the PJRT plugin (corrupted exe/buffer state in meta.zig visitors).
+        // The original zml example uses concurrent futures from main() stack locals,
+        // but storing results in a heap-allocated Model struct triggers the bug.
+        self.embed_prefill_exe = try compileEmbedTokens(allocator, io, platform, self.embed_tokens, compilation_opts, seqlen, &progress);
+        self.embed_decode_exe = try compileEmbedTokens(allocator, io, platform, self.embed_tokens, compilation_opts, 1, &progress);
+        self.lm_head_exe = try compileLmHead(allocator, io, platform, self.lm_head, self.embed_tokens, compilation_opts, &progress);
+        self.df_exe = try compileDepthformer(allocator, io, platform, self.depthformer, compilation_opts, &progress);
+        self.audio_emb_exe = try compileAudioEmbedding(allocator, io, platform, self.audio_embedding, compilation_opts, &progress);
+        self.prefill_exe = try compileBackbone(allocator, io, platform, self.backbone, compilation_opts, seqlen, true, &progress);
+        self.decode_exe = try compileBackbone(allocator, io, platform, self.backbone, compilation_opts, 1, false, &progress);
 
-        var decode_fut = try io.concurrent(compileBackbone, .{
-            allocator, io, platform, lfm_backbone, compilation_opts, 1, false, &progress,
-        });
-        defer if (decode_fut.cancel(io)) |exe| exe.deinit() else |_| {};
-
-        var embed_prefill_fut = try io.concurrent(compileEmbedTokens, .{
-            allocator, io, platform, embed_tokens, compilation_opts, seqlen, &progress,
-        });
-        defer if (embed_prefill_fut.cancel(io)) |exe| exe.deinit() else |_| {};
-
-        var embed_decode_fut = try io.concurrent(compileEmbedTokens, .{
-            allocator, io, platform, embed_tokens, compilation_opts, 1, &progress,
-        });
-        defer if (embed_decode_fut.cancel(io)) |exe| exe.deinit() else |_| {};
-
-        var lm_head_fut = try io.concurrent(compileLmHead, .{
-            allocator, io, platform, lm_head, embed_tokens, compilation_opts, &progress,
-        });
-        defer if (lm_head_fut.cancel(io)) |exe| exe.deinit() else |_| {};
-
-        var df_fut = try io.concurrent(compileDepthformer, .{
-            allocator, io, platform, df, compilation_opts, &progress,
-        });
-        defer if (df_fut.cancel(io)) |exe| exe.deinit() else |_| {};
-
-        var audio_emb_fut = try io.concurrent(compileAudioEmbedding, .{
-            allocator, io, platform, audio_embedding, compilation_opts, &progress,
-        });
-        defer if (audio_emb_fut.cancel(io)) |exe| exe.deinit() else |_| {};
-
-        // Pre-compile conformer for max audio duration (~30s = ~4800 mel frames).
-        const max_mel_frames: u32 = 4800;
-        var conformer_fut = try io.concurrent(compileConformer, .{
-            allocator, io, platform, conformer, max_mel_frames, &.{sharding}, &progress,
-        });
-        defer if (conformer_fut.cancel(io)) |exe| exe.deinit() else |_| {};
-
-        // Pre-compile detokenizer for max code frames (seqlen/4 — typical audio
-        // generation produces far fewer code frames than the full sequence length).
-        const max_code_frames: u32 = seqlen / 4;
-        var detok_fut = try io.concurrent(compileDetokenizer, .{
-            allocator, io, platform, detok, max_code_frames, &.{sharding}, &progress,
-        });
-        defer if (detok_fut.cancel(io)) |r| {
-            r.exe.deinit();
-        } else |_| {};
-
-        // Load main weights.
-        var weights_fut = try io.concurrent(loadWeights, .{
-            &lfm_backbone, &embed_tokens, &lm_head, &audio_embedding, &df, &conformer,
+        self.weights = try loadWeights(
+            &self.backbone, &self.embed_tokens, &self.lm_head, &self.audio_embedding, &self.depthformer, &self.conformer,
             allocator, io, platform, &store, &.{sharding}, &progress,
-        });
-        defer if (weights_fut.cancel(io)) |w| {
-            var ww = w;
-            ww.deinit(allocator);
-        } else |_| {};
-
-        // Load detokenizer weights.
-        var detok_weights_fut = try io.concurrent(loadDetokWeights, .{
-            &detok, allocator, io, platform, &detok_store, &.{sharding}, &progress,
-        });
-        defer if (detok_weights_fut.cancel(io)) |w| {
-            allocator.free(w.lfm_backbone.layers_);
-        } else |_| {};
-
-        // --- Await all futures ---
-        const prefill_exe = try prefill_fut.await(io);
-        const decode_exe = try decode_fut.await(io);
-        const embed_prefill_exe = try embed_prefill_fut.await(io);
-        const embed_decode_exe = try embed_decode_fut.await(io);
-        const lm_head_exe_ = try lm_head_fut.await(io);
-        const df_exe = try df_fut.await(io);
-        const audio_emb_exe = try audio_emb_fut.await(io);
-        const conformer_exe = try conformer_fut.await(io);
-        const detok_result = try detok_fut.await(io);
-        var weights = try weights_fut.await(io);
-        _ = &weights;
-        const detok_weights = try detok_weights_fut.await(io);
+        );
+        self.detok_weights = try loadDetokWeights(
+            &self.detokenizer, allocator, io, platform, &detok_store, &.{sharding}, &progress,
+        );
 
         progress.end();
         log.info("All kernels compiled and weights loaded.", .{});
 
         // --- Initialize runtime state ---
-        var cache_buffers = try compilation_opts.cache.initBuffers(allocator, io, platform, sharding);
-        errdefer backbone_mod.Cache.deinitBuffers(&cache_buffers);
-
-        var attn_meta_buffers = try compilation_opts.attention_metadata.initBuffer(io, platform, sharding);
-        errdefer attention.Metadata.deinitBuffer(&attn_meta_buffers);
-
+        self.cache = try compilation_opts.cache.initBuffers(allocator, io, platform, sharding);
+        self.attn_meta = try compilation_opts.attention_metadata.initBuffer(io, platform, sharding);
         const seed: u128 = @intCast(std.Io.Clock.now(.real, io).toNanoseconds());
-        var rng_buffers = try zml.Tensor.Rng.initBuffer(platform, seed, io, sharding);
-        errdefer zml.Tensor.Rng.deinitBuffer(&rng_buffers);
+        self.rng = try zml.Tensor.Rng.initBuffer(platform, seed, io, sharding);
 
-        return .{
-            .backbone = lfm_backbone,
-            .embed_tokens = embed_tokens,
-            .lm_head = lm_head,
-            .audio_embedding = audio_embedding,
-            .depthformer = df,
-            .conformer = conformer,
-            .detokenizer = detok,
-
-            .prefill_exe = prefill_exe,
-            .decode_exe = decode_exe,
-            .embed_prefill_exe = embed_prefill_exe,
-            .embed_decode_exe = embed_decode_exe,
-            .lm_head_exe = lm_head_exe_,
-            .df_exe = df_exe,
-            .audio_emb_exe = audio_emb_exe,
-            .conformer_exe = conformer_exe,
-            .detok_exe = detok_result.exe,
-
-            .weights = weights,
-            .detok_weights = detok_weights,
-
-            .cache = cache_buffers,
-            .attn_meta = attn_meta_buffers,
-            .rng = rng_buffers,
-
-            .detok_cache_template = detok_result.cache,
-            .detok_attn_meta_template = detok_result.attn_meta,
-
-            .config = config,
-            .seqlen = seqlen,
-            .sharding = sharding,
-            .allocator = allocator,
-        };
+        self.config = config;
+        self.seqlen = seqlen;
+        self.sharding = sharding;
+        self.allocator = allocator;
     }
 
     /// Reset the backbone cache to zeros for a new inference run.
@@ -297,8 +196,6 @@ pub const Model = struct {
         self.lm_head_exe.deinit();
         self.df_exe.deinit();
         self.audio_emb_exe.deinit();
-        self.conformer_exe.deinit();
-        self.detok_exe.deinit();
 
         self.weights.deinit(self.allocator);
         self.allocator.free(self.detok_weights.lfm_backbone.layers_);
@@ -531,7 +428,7 @@ const DetokCompileResult = struct {
     attn_meta: attention.Metadata,
 };
 
-fn compileConformer(
+pub fn compileConformer(
     allocator: std.mem.Allocator,
     io: std.Io,
     platform: *zml.Platform,
@@ -550,7 +447,7 @@ fn compileConformer(
     return try platform.compile(allocator, io, conformer, .forward, .{mel}, .{ .shardings = shardings });
 }
 
-fn compileDetokenizer(
+pub fn compileDetokenizer(
     allocator: std.mem.Allocator,
     io: std.Io,
     platform: *zml.Platform,

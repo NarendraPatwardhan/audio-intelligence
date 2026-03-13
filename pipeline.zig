@@ -1,7 +1,8 @@
 /// Inference pipelines for LFM2.5-Audio — TTS and STT.
 ///
-/// Both pipelines take a fully-initialized `*Model` and perform inference
-/// without any compilation steps. All kernels and weights are pre-loaded.
+/// Both pipelines take a fully-initialized `*Model` and perform inference.
+/// Core kernels are pre-compiled at init; conformer and detokenizer are
+/// compiled lazily for the actual input size.
 
 const std = @import("std");
 
@@ -214,10 +215,39 @@ pub fn runTts(
         const num_frames: u32 = @intCast(audio_codes.items.len / 8);
         log.info("Detokenizing {} audio code frames...", .{num_frames});
 
+        // Compile detokenizer for the actual number of code frames (lazy — not pre-compiled).
+        log.info("Compiling detokenizer for {} code frames...", .{num_frames});
+        const detok_cfg = detokenizer_mod.detok_config;
+        const upsampled_seq: u32 = num_frames * detokenizer_mod.upsample_factor;
+
+        const detok_cache_template: backbone_mod.Cache = .{
+            .kv = .init(.init(.{
+                .layer = model.detokenizer.lfm_backbone.num_attention_layers,
+                .batch = 1,
+                .k = upsampled_seq,
+                .h = detok_cfg.num_key_value_heads,
+                .hd = detok_cfg.hidden_size / detok_cfg.num_attention_heads,
+            }, .f32)),
+            .conv = .init(.init(.{
+                .layer = model.detokenizer.lfm_backbone.num_conv_layers,
+                .batch = 1,
+                .seq = detok_cfg.conv_L_cache,
+                .d = detok_cfg.hidden_size,
+            }, .f32)),
+        };
+        const detok_attn_meta_template: attention.Metadata = .init(.fromBackend(.vanilla, upsampled_seq, detok_cfg.num_attention_heads));
+        const detok_attn_params: attention.Parameters = .init(.fromBackend(.vanilla));
+        const detok_codes_tensor: zml.Tensor = .init(.{ .batch = 1, .codebook = 8, .seq = num_frames }, .u32);
+
+        var detok_exe = try @constCast(platform).compile(allocator, io, model.detokenizer, .forward, .{
+            detok_codes_tensor, detok_cache_template, detok_attn_meta_template, detok_attn_params,
+        }, .{ .shardings = &.{model.sharding} });
+        defer detok_exe.deinit();
+
         // Initialize detokenizer cache for this run.
-        var detok_cache = try model.detok_cache_template.initBuffers(allocator, io, platform, model.sharding);
+        var detok_cache = try detok_cache_template.initBuffers(allocator, io, platform, model.sharding);
         defer backbone_mod.Cache.deinitBuffers(&detok_cache);
-        var detok_attn_meta = try model.detok_attn_meta_template.initBuffer(io, platform, model.sharding);
+        var detok_attn_meta = try detok_attn_meta_template.initBuffer(io, platform, model.sharding);
         defer attention.Metadata.deinitBuffer(&detok_attn_meta);
 
         // Prepare codes buffer: transpose from interleaved to (codebook, seq) layout.
@@ -236,12 +266,12 @@ pub fn runTts(
         log.info("Running detokenizer...", .{});
         var frames_buf: zml.Buffer = undefined;
         {
-            var ea = try model.detok_exe.args(allocator);
+            var ea = try detok_exe.args(allocator);
             defer ea.deinit(allocator);
-            var er = try model.detok_exe.results(allocator);
+            var er = try detok_exe.results(allocator);
             defer er.deinit(allocator);
             ea.set(.{ &model.detok_weights, &codes_buf, &detok_cache, &detok_attn_meta });
-            model.detok_exe.call(ea, &er);
+            detok_exe.call(ea, &er);
 
             const Result = struct { zml.Buffer, zml.Bufferized(backbone_mod.Cache) };
             var res = er.get(Result);
@@ -319,14 +349,20 @@ pub fn runStt(
     var mel_buf: zml.Buffer = try .fromBytes(io, platform, mel_shape, model.sharding, std.mem.sliceAsBytes(mel.data));
     defer mel_buf.deinit();
 
+    // Compile conformer for the actual mel frame count (lazy — not pre-compiled at init).
+    log.info("Compiling conformer for {} mel frames...", .{mel.n_frames});
+    const mel_tensor: zml.Tensor = .init(.{ .batch = 1, .seq = mel.n_frames, .d = mel.n_mels }, .f32);
+    var conformer_exe = try @constCast(platform).compile(allocator, io, model.conformer, .forward, .{mel_tensor}, .{ .shardings = &.{model.sharding} });
+    defer conformer_exe.deinit();
+
     log.info("Running conformer encoder...", .{});
     var audio_embeddings_buf: zml.Buffer = b: {
-        var ea = try model.conformer_exe.args(allocator);
+        var ea = try conformer_exe.args(allocator);
         defer ea.deinit(allocator);
-        var er = try model.conformer_exe.results(allocator);
+        var er = try conformer_exe.results(allocator);
         defer er.deinit(allocator);
         ea.set(.{ &model.weights.conformer, &mel_buf });
-        model.conformer_exe.call(ea, &er);
+        conformer_exe.call(ea, &er);
         break :b er.get(zml.Buffer);
     };
     defer audio_embeddings_buf.deinit();
