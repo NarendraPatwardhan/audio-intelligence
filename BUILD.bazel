@@ -2,6 +2,17 @@ load("@rules_zig//zig:defs.bzl", "zig_binary")
 
 zig_binary(
     name = "audio-intelligence",
+    srcs = [
+        "audio.zig",
+        "backbone.zig",
+        "config.zig",
+        "conformer.zig",
+        "depthformer.zig",
+        "detokenizer.zig",
+        "layers.zig",
+        "model.zig",
+        "pipeline.zig",
+    ],
     main = "main.zig",
     deps = [
         "@zml//bazel",

@@ -1,0 +1,20 @@
+--- a/zml/tensor.zig	2026-03-13 18:51:10.633199222 +0100
++++ b/zml/tensor.zig	2026-03-13 18:51:22.748309453 +0100
+@@ -502,13 +502,15 @@
+             },
+             .IRFFT => blk: {
+                 stdx.debug.assert(self.dtype().isComplex(), "fft({any}) expects tensor type to be complex, got {}", .{ opts, self.dtype() });
+-                stdx.debug.assert(std.mem.eql(i64, self.dims()[self.rank() - opts.length.len ..], opts.length), "fft({any}) expects tensor last dimensions to match given lengths, got {} and {}", .{ opts, self.dims()[self.rank() - opts.length.len ..].len, opts.length.len });
++                // For IRFFT, input has n/2+1 complex bins and opts.length specifies the output size n.
++                const expected_input_dim = @divExact(opts.length[opts.length.len - 1], 2) + 1;
++                stdx.debug.assert(self.dim(-1) == expected_input_dim, "fft({any}) expects tensor last dimension to be length/2+1, got {} and {}", .{ opts, self.dim(-1), expected_input_dim });
+ 
+                 const dt: DataType = switch (self.dtype()) {
+                     .c64 => .f32,
+                     else => .f64,
+                 };
+-                const shape_ = self._shape.setDim(-1, @divExact(self.dim(-1) - 1, 2));
++                const shape_ = self._shape.setDim(-1, opts.length[opts.length.len - 1]);
+                 break :blk shape_.withDtype(dt);
+             },
+         };

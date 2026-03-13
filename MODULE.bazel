@@ -15,11 +15,13 @@ git_override(
     remote = "https://github.com/zml/rules_zig.git",
 )
 
-# zml: pin to a specific commit
+# zml: pin to a specific commit, with IRFFT output shape fix
 git_override(
     module_name = "zml",
     commit = "70e4c9953d758d7a5dd7c54c179423b28072c415",
     remote = "https://github.com/zml/zml.git",
+    patches = ["//patches:zml-irfft-fix.patch"],
+    patch_strip = 1,
 )
 
 # To develop against a local zml clone instead:
