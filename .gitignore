@@ -1,0 +1,26 @@
+# Bazel
+/bazel-*
+.bazel-cache/
+
+# Zig
+zig-cache/
+zig-out/
+.zig-cache/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
