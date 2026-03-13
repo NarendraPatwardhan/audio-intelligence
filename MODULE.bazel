@@ -4,6 +4,9 @@ bazel_dep(name = "rules_cc", version = "0.2.16")
 bazel_dep(name = "rules_rs", version = "0.0.41")
 bazel_dep(name = "rules_zig", version = "0.12.2")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
+bazel_dep(name = "rules_oci", version = "2.2.7")
+bazel_dep(name = "rules_distroless", version = "0.6.2")
 bazel_dep(name = "llvm", version = "0.6.1")
 bazel_dep(name = "platforms", version = "1.0.0")
 bazel_dep(name = "zml")
@@ -19,9 +22,9 @@ git_override(
 git_override(
     module_name = "zml",
     commit = "70e4c9953d758d7a5dd7c54c179423b28072c415",
-    remote = "https://github.com/zml/zml.git",
-    patches = ["//patches:zml-irfft-fix.patch"],
     patch_strip = 1,
+    patches = ["//patches:zml-irfft-fix.patch"],
+    remote = "https://github.com/zml/zml.git",
 )
 
 # To develop against a local zml clone instead:
@@ -50,6 +53,7 @@ zig.mirrors(urls = [
 use_repo(zig, "zig_toolchains")
 
 register_toolchains("@rules_zig//zig/target:all")
+
 register_toolchains("@zig_toolchains//:all")
 ###
 
@@ -72,3 +76,7 @@ register_toolchains("@default_rust_toolchains//:all")
 non_module_deps = use_extension("//:non_module_deps.bzl", "non_module_deps")
 use_repo(non_module_deps, "arocc", "translate-c")
 ###
+
+### OCI container image (distroless base is pulled by zml's MODULE.bazel)
+oci = use_extension("@rules_oci//oci:extensions.bzl", "oci")
+use_repo(oci, "distroless_cc_debian12", "distroless_cc_debian12_linux_amd64")

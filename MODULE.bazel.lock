@@ -424,40 +424,11 @@
     "@@rules_oci+//oci:extensions.bzl%oci": {
       "general": {
         "bzlTransitiveDigest": "+eLA5tKLmYYsk3vwQ5V6L8BLyV5uoQPm6tbs+jLOFNk=",
-        "usagesDigest": "Uf6/2LPrT+y1SlftVyrz19poY5MTVjHgUABytLeQnJA=",
+        "usagesDigest": "zfn+FbEB12IID9ABgSMI4DacrqznGLpSkn4HiXbnbV0=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
         "generatedRepoSpecs": {
-          "distroless_cc_debian12_linux_amd64": {
-            "repoRuleId": "@@rules_oci+//oci/private:pull.bzl%oci_pull",
-            "attributes": {
-              "www_authenticate_challenges": {},
-              "scheme": "https",
-              "registry": "gcr.io",
-              "repository": "distroless/cc-debian12",
-              "identifier": "sha256:eccec5274132c1be0ce5d2c8e6fe41033e64af5e987ccee9007826e4c012069d",
-              "platform": "linux/amd64",
-              "target_name": "distroless_cc_debian12_linux_amd64",
-              "bazel_tags": []
-            }
-          },
-          "distroless_cc_debian12": {
-            "repoRuleId": "@@rules_oci+//oci/private:pull.bzl%oci_alias",
-            "attributes": {
-              "target_name": "distroless_cc_debian12",
-              "www_authenticate_challenges": {},
-              "scheme": "https",
-              "registry": "gcr.io",
-              "repository": "distroless/cc-debian12",
-              "identifier": "sha256:eccec5274132c1be0ce5d2c8e6fe41033e64af5e987ccee9007826e4c012069d",
-              "platforms": {
-                "@@platforms//cpu:x86_64": "@distroless_cc_debian12_linux_amd64"
-              },
-              "bzlmod_repository": "distroless_cc_debian12",
-              "reproducible": true
-            }
-          },
           "oci_crane_darwin_amd64": {
             "repoRuleId": "@@rules_oci+//oci:repositories.bzl%crane_repositories",
             "attributes": {
@@ -569,6 +540,35 @@
             "attributes": {
               "toolchain_type": "@rules_oci//oci:regctl_toolchain_type",
               "toolchain": "@oci_regctl_{platform}//:regctl_toolchain"
+            }
+          },
+          "distroless_cc_debian12_linux_amd64": {
+            "repoRuleId": "@@rules_oci+//oci/private:pull.bzl%oci_pull",
+            "attributes": {
+              "www_authenticate_challenges": {},
+              "scheme": "https",
+              "registry": "gcr.io",
+              "repository": "distroless/cc-debian12",
+              "identifier": "sha256:eccec5274132c1be0ce5d2c8e6fe41033e64af5e987ccee9007826e4c012069d",
+              "platform": "linux/amd64",
+              "target_name": "distroless_cc_debian12_linux_amd64",
+              "bazel_tags": []
+            }
+          },
+          "distroless_cc_debian12": {
+            "repoRuleId": "@@rules_oci+//oci/private:pull.bzl%oci_alias",
+            "attributes": {
+              "target_name": "distroless_cc_debian12",
+              "www_authenticate_challenges": {},
+              "scheme": "https",
+              "registry": "gcr.io",
+              "repository": "distroless/cc-debian12",
+              "identifier": "sha256:eccec5274132c1be0ce5d2c8e6fe41033e64af5e987ccee9007826e4c012069d",
+              "platforms": {
+                "@@platforms//cpu:x86_64": "@distroless_cc_debian12_linux_amd64"
+              },
+              "bzlmod_repository": "distroless_cc_debian12",
+              "reproducible": true
             }
           }
         },

@@ -1,3 +1,6 @@
+load("@aspect_bazel_lib//lib:tar.bzl", "mtree_spec", "tar")
+load("@aspect_bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@rules_zig//zig:defs.bzl", "zig_binary")
 
 zig_binary(
@@ -18,4 +21,50 @@ zig_binary(
         "@zml//bazel",
         "@zml//zml",
     ],
+)
+
+# --- OCI container image ---
+# Build with: bazel build //:build-oci-image --@zml//platforms:cuda
+
+mtree_spec(
+    name = "mtree",
+    srcs = [":audio-intelligence"],
+)
+
+tar(
+    name = "archive",
+    srcs = [":audio-intelligence"],
+    args = [
+        "--options",
+        ",".join([
+            "zstd:compression-level=19",
+            "zstd:threads=16",
+        ]),
+    ],
+    compress = "zstd",
+    mtree = ":mtree",
+)
+
+oci_image(
+    name = "image_",
+    base = "@distroless_cc_debian12",
+    entrypoint = ["/audio-intelligence"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+    ],
+    tars = [":archive"],
+)
+
+platform_transition_filegroup(
+    name = "build-oci-image",
+    srcs = [":image_"],
+    tags = ["manual"],
+    target_platform = "//platforms:linux_amd64",
+)
+
+oci_load(
+    name = "load-oci-image",
+    image = ":build-oci-image",
+    repo_tags = ["audio-intelligence:latest"],
+    tags = ["manual"],
 )

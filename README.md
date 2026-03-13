@@ -61,6 +61,38 @@ The `--@zml//platforms:cuda` flag is a Bazel build setting that targets CUDA. Om
 | `--seed` | 42 | RNG seed for sampling |
 | `--backend` | auto | Attention backend (`vanilla`, `cuda_fa2`, `cuda_fa3`) |
 
+## Docker
+
+Build an OCI container image with CUDA support:
+
+```bash
+# Build
+bazel build //:build-oci-image --@zml//platforms:cuda
+
+# Load into Docker
+bazel run //:load-oci-image --@zml//platforms:cuda
+```
+
+Run the container (mount model weights and an output directory):
+
+```bash
+# TTS
+docker run --gpus all \
+  -v /path/to/model:/model -v /path/to/output:/output \
+  audio-intelligence:latest \
+  --mode=tts --input="Hello, how are you?" --output=/output/output.wav \
+  --model=/model
+
+# STT
+docker run --gpus all \
+  -v /path/to/model:/model -v /path/to/output:/output \
+  audio-intelligence:latest \
+  --mode=stt --input=/output/output.wav \
+  --model=/model
+```
+
+The image uses [distroless/cc-debian12](https://github.com/GoogleContainerTools/distroless) as the base and compresses the binary layer with zstd level 19.
+
 ## Tested with
 
 GTX 1660 Ti (6GB). On this GPU, `cuda_fa2`/`cuda_fa3` are not supported (requires sm_80+), so `--backend=vanilla` is needed. Sequence length is also reduced to fit in VRAM:
@@ -83,6 +115,8 @@ bazel run //:audio-intelligence --@zml//platforms:cuda -- \
   --backend=vanilla \
   --seqlen=256
 ```
+
+The image uses [distroless/cc-debian12](https://github.com/GoogleContainerTools/distroless) as the base and compresses the binary layer with zstd level 19.
 
 ## Using zml externally
 

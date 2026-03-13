@@ -5,3 +5,16 @@ platform(
         "@llvm//constraints/libc:gnu.2.28",
     ],
 )
+
+platform(
+    name = "linux_amd64",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+        "@llvm//constraints/libc:gnu.2.28",
+    ],
+    flags = [
+        "--force_pic=true",
+    ],
+    visibility = ["//visibility:public"],
+)
