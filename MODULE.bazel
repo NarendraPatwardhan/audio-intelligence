@@ -1,0 +1,72 @@
+module(name = "audio-intelligence")
+
+bazel_dep(name = "rules_cc", version = "0.2.16")
+bazel_dep(name = "rules_rs", version = "0.0.41")
+bazel_dep(name = "rules_zig", version = "0.12.2")
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "llvm", version = "0.6.1")
+bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "zml")
+
+# rules_zig: MUST use zml's fork
+git_override(
+    module_name = "rules_zig",
+    commit = "6c5d6a07b4ef48be894e7418bcae37bac54e1c2e",
+    remote = "https://github.com/zml/rules_zig.git",
+)
+
+# zml: pin to a specific commit
+git_override(
+    module_name = "zml",
+    commit = "70e4c9953d758d7a5dd7c54c179423b28072c415",
+    remote = "https://github.com/zml/zml.git",
+)
+
+# To develop against a local zml clone instead:
+# local_path_override(module_name = "zml", path = "../zml")
+
+### Zig toolchain — MUST match zml's version
+zig = use_extension("@rules_zig//zig:extensions.bzl", "zig")
+zig.index(file = "//bazel:zig_index.json")
+zig.toolchain(zig_version = "0.16.0-dev.2722+f16eb18ce")
+zig.mirrors(urls = [
+    "https://pkg.machengine.org/zig",
+    "https://zigmirror.hryx.net/zig",
+    "https://zig.linus.dev/zig",
+    "https://zig.squirl.dev",
+    "https://zig.florent.dev",
+    "https://zig.mirror.mschae23.de/zig",
+    "https://zigmirror.meox.dev",
+    "https://ziglang.freetls.fastly.net",
+    "https://zig.tilok.dev",
+    "https://zig-mirror.tsimnet.eu/zig",
+    "https://zig.karearl.com/zig",
+    "https://pkg.earth/zig",
+    "https://fs.liujiacai.net/zigbuilds",
+    "https://ziglang.org/builds/",
+])
+use_repo(zig, "zig_toolchains")
+
+register_toolchains("@rules_zig//zig/target:all")
+register_toolchains("@zig_toolchains//:all")
+###
+
+### LLVM toolchains
+register_toolchains("@llvm//toolchain:all")
+###
+
+### Rust toolchain (required by zml tokenizer)
+rs_toolchains = use_extension("@rules_rs//rs/experimental/toolchains:module_extension.bzl", "toolchains")
+rs_toolchains.toolchain(
+    edition = "2024",
+    version = "1.94.0",
+)
+use_repo(rs_toolchains, "default_rust_toolchains")
+
+register_toolchains("@default_rust_toolchains//:all")
+###
+
+### Non-module dependencies (translate-c, arocc)
+non_module_deps = use_extension("//:non_module_deps.bzl", "non_module_deps")
+use_repo(non_module_deps, "arocc", "translate-c")
+###
