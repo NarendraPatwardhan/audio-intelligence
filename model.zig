@@ -110,7 +110,7 @@ pub const Model = struct {
         self.conformer = conformer_mod.ConformerEncoder.init(allocator, store.view(), config);
 
         // --- Load detokenizer from separate safetensors ---
-        const detok_path = try std.fmt.allocPrint(allocator, "{s}/detokenizer.safetensors", .{model_path});
+        const detok_path = try std.fmt.allocPrint(allocator, "{s}/audio_detokenizer/model.safetensors", .{model_path});
         defer allocator.free(detok_path);
         var detok_registry: zml.safetensors.TensorRegistry = try .fromPath(allocator, io, detok_path);
         defer detok_registry.deinit();

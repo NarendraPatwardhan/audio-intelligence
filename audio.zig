@@ -154,6 +154,106 @@ pub fn writeWav(io: std.Io, path: []const u8, samples: []const f32, sample_rate:
     try writer.interface.flush();
 }
 
+/// Encode f32 samples as a 16-bit PCM mono WAV byte buffer.
+pub fn encodeWav(allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32) ![]u8 {
+    const num_samples: u32 = @intCast(samples.len);
+    const data_size = num_samples * 2;
+
+    const header: WavHeader = .{
+        .file_size = 36 + data_size,
+        .num_channels = 1,
+        .sample_rate = sample_rate,
+        .byte_rate = sample_rate * 2,
+        .block_align = 2,
+        .bits_per_sample = 16,
+        .data_size = data_size,
+    };
+
+    const total_size: usize = @sizeOf(WavHeader) + data_size;
+    var buf = try std.ArrayList(u8).initCapacity(allocator, total_size);
+    errdefer buf.deinit(allocator);
+
+    buf.appendSlice(allocator, std.mem.asBytes(&header)) catch unreachable;
+
+    for (samples) |s| {
+        const clamped = @max(-1.0, @min(1.0, s));
+        const sample_i16: i16 = @intFromFloat(clamped * 32767.0);
+        buf.appendSlice(allocator, std.mem.asBytes(&sample_i16)) catch unreachable;
+    }
+
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Decode a WAV byte buffer into f32 samples (in-memory, no file I/O).
+pub fn decodeWav(allocator: std.mem.Allocator, data: []const u8) !WavData {
+    if (data.len < @sizeOf(WavHeader)) return error.InvalidWavFile;
+
+    var header: WavHeader = undefined;
+    @memcpy(std.mem.asBytes(&header), data[0..@sizeOf(WavHeader)]);
+
+    if (!std.mem.eql(u8, &header.riff_id, "RIFF") or
+        !std.mem.eql(u8, &header.wave_id, "WAVE") or
+        !std.mem.eql(u8, &header.fmt_id, "fmt "))
+    {
+        return error.InvalidWavFile;
+    }
+
+    // Find data chunk by scanning past fmt header.
+    var pos: usize = 12;
+    var data_offset: usize = 0;
+    var data_size: u32 = 0;
+    while (pos + 8 <= data.len) {
+        const chunk_id = data[pos..][0..4];
+        const chunk_size = std.mem.readInt(u32, data[pos + 4 ..][0..4], .little);
+
+        if (std.mem.eql(u8, chunk_id, "fmt ")) {
+            if (pos + 8 + chunk_size <= data.len and chunk_size >= 16) {
+                @memcpy(std.mem.asBytes(&header.audio_format), data[pos + 8 ..][0..2]);
+                @memcpy(std.mem.asBytes(&header.num_channels), data[pos + 10 ..][0..2]);
+                @memcpy(std.mem.asBytes(&header.sample_rate), data[pos + 12 ..][0..4]);
+                @memcpy(std.mem.asBytes(&header.bits_per_sample), data[pos + 22 ..][0..2]);
+            }
+        } else if (std.mem.eql(u8, chunk_id, "data")) {
+            data_size = chunk_size;
+            data_offset = pos + 8;
+            break;
+        }
+        pos += 8 + chunk_size;
+        if (chunk_size % 2 != 0) pos += 1;
+    }
+
+    if (data_offset == 0) return error.InvalidWavFile;
+    if (header.audio_format != 1) return error.UnsupportedFormat;
+    if (header.num_channels != 1) return error.UnsupportedFormat;
+
+    const bytes_per_sample = header.bits_per_sample / 8;
+    const num_samples = data_size / bytes_per_sample;
+    const samples = try allocator.alloc(f32, num_samples);
+    errdefer allocator.free(samples);
+
+    const pcm_data = data[data_offset..][0..data_size];
+
+    if (header.bits_per_sample == 16) {
+        for (0..num_samples) |i| {
+            const sample = std.mem.readInt(i16, pcm_data[i * 2 ..][0..2], .little);
+            samples[i] = @as(f32, @floatFromInt(sample)) / 32768.0;
+        }
+    } else if (header.bits_per_sample == 32) {
+        for (0..num_samples) |i| {
+            const bits = std.mem.readInt(u32, pcm_data[i * 4 ..][0..4], .little);
+            samples[i] = @as(f32, @bitCast(bits));
+        }
+    } else {
+        return error.UnsupportedFormat;
+    }
+
+    return .{
+        .samples = samples,
+        .sample_rate = header.sample_rate,
+        .allocator = allocator,
+    };
+}
+
 // --- Mel Spectrogram ---
 
 pub const MelResult = struct {

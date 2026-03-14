@@ -23,7 +23,10 @@ git_override(
     module_name = "zml",
     commit = "70e4c9953d758d7a5dd7c54c179423b28072c415",
     patch_strip = 1,
-    patches = ["//patches:zml-irfft-fix.patch"],
+    patches = [
+        "//patches:zml-irfft-fix.patch",
+        "//patches:zml-pjrt-branch-quota.patch",
+    ],
     remote = "https://github.com/zml/zml.git",
 )
 

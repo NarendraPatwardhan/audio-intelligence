@@ -3,37 +3,48 @@ load("@aspect_bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@rules_zig//zig:defs.bzl", "zig_binary")
 
+_COMMON_SRCS = [
+    "audio.zig",
+    "backbone.zig",
+    "config.zig",
+    "conformer.zig",
+    "depthformer.zig",
+    "detokenizer.zig",
+    "layers.zig",
+    "model.zig",
+    "pipeline.zig",
+]
+
+_COMMON_DEPS = [
+    "@zml//bazel",
+    "@zml//zml",
+]
+
 zig_binary(
     name = "audio-intelligence",
-    srcs = [
-        "audio.zig",
-        "backbone.zig",
-        "config.zig",
-        "conformer.zig",
-        "depthformer.zig",
-        "detokenizer.zig",
-        "layers.zig",
-        "model.zig",
-        "pipeline.zig",
-    ],
+    srcs = _COMMON_SRCS,
     main = "main.zig",
-    deps = [
-        "@zml//bazel",
-        "@zml//zml",
-    ],
+    deps = _COMMON_DEPS,
 )
 
-# --- OCI container image ---
+zig_binary(
+    name = "audio-intelligence-server",
+    srcs = _COMMON_SRCS,
+    main = "server.zig",
+    deps = _COMMON_DEPS,
+)
+
+# --- OCI container image (server) ---
 # Build with: bazel build //:build-oci-image --@zml//platforms:cuda
 
 mtree_spec(
     name = "mtree",
-    srcs = [":audio-intelligence"],
+    srcs = [":audio-intelligence-server"],
 )
 
 tar(
     name = "archive",
-    srcs = [":audio-intelligence"],
+    srcs = [":audio-intelligence-server"],
     args = [
         "--options",
         ",".join([
@@ -48,7 +59,7 @@ tar(
 oci_image(
     name = "image_",
     base = "@distroless_cc_debian12",
-    entrypoint = ["/audio-intelligence"],
+    entrypoint = ["/audio-intelligence-server"],
     target_compatible_with = [
         "@platforms//os:linux",
     ],

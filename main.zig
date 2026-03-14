@@ -10,6 +10,7 @@ const zml = @import("zml");
 const stdx = zml.stdx;
 const attention = zml.attention.attention;
 
+const audio = @import("audio.zig");
 const model_mod = @import("model.zig");
 const pipeline = @import("pipeline.zig");
 
@@ -121,25 +122,44 @@ pub fn main(init: std.process.Init) !void {
 
     // 6. Dispatch to pipeline.
     switch (args.mode) {
-        .tts => try pipeline.runTts(
-            model,
-            allocator,
-            io,
-            platform,
-            args.input.?,
-            args.output orelse "output.wav",
-            args.voice,
-            max_tokens,
-            tokenizer,
-        ),
-        .stt => try pipeline.runStt(
-            model,
-            allocator,
-            io,
-            platform,
-            args.input.?,
-            max_tokens,
-            tokenizer,
-        ),
+        .tts => {
+            const result = try pipeline.runTts(
+                model,
+                allocator,
+                io,
+                platform,
+                args.input.?,
+                args.voice,
+                max_tokens,
+                tokenizer,
+            );
+            defer if (result.samples.len > 0) allocator.free(result.samples);
+
+            if (result.samples.len > 0) {
+                const output_path = args.output orelse "output.wav";
+                try audio.writeWav(io, output_path, result.samples, result.sample_rate);
+                log.info("Written to {s}", .{output_path});
+            }
+        },
+        .stt => {
+            var wav = try audio.readWav(allocator, io, args.input.?);
+            defer wav.deinit();
+
+            const result = try pipeline.runStt(
+                model,
+                allocator,
+                io,
+                platform,
+                wav,
+                max_tokens,
+                tokenizer,
+            );
+            defer allocator.free(result.text);
+
+            var stdout = std.Io.File.stdout().writer(io, &.{});
+            stdout.interface.writeAll(result.text) catch {};
+            stdout.interface.writeAll("\n") catch {};
+            stdout.interface.flush() catch {};
+        },
     }
 }

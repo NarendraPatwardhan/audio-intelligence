@@ -20,6 +20,15 @@ const model_mod = @import("model.zig");
 
 const log = std.log.scoped(.lfm_audio);
 
+pub const TtsResult = struct {
+    samples: []f32, // owned by caller's allocator; empty if no audio generated
+    sample_rate: u32,
+};
+
+pub const SttResult = struct {
+    text: []u8, // owned by caller's allocator
+};
+
 // --- TTS Pipeline ---
 
 pub fn runTts(
@@ -28,14 +37,13 @@ pub fn runTts(
     io: std.Io,
     platform: *const zml.Platform,
     input_text: []const u8,
-    output_path: []const u8,
     voice: []const u8,
     max_tokens: u32,
     tokenizer: zml.tokenizer.Tokenizer,
-) !void {
+) !TtsResult {
+
     log.info("TTS input: \"{s}\"", .{input_text});
     log.info("Voice: {s}", .{voice});
-    log.info("Output: {s}", .{output_path});
 
     // Step 1: Tokenize the prompt.
     const prompt_tokens = try tokenizeTtsPrompt(allocator, tokenizer, input_text, voice);
@@ -44,7 +52,7 @@ pub fn runTts(
 
     if (prompt_tokens.len > model.seqlen) {
         log.err("Prompt too long: {} tokens > seqlen {}", .{ prompt_tokens.len, model.seqlen });
-        return;
+        return error.PromptTooLong;
     }
 
     // Step 2: Embed prompt tokens.
@@ -211,93 +219,91 @@ pub fn runTts(
     log.info("Generated {} tokens, collected {} audio code frames.", .{ generated, audio_codes.items.len / 8 });
 
     // Step 6: Detokenize audio codes to waveform.
-    if (audio_codes.items.len > 0) {
-        const num_frames: u32 = @intCast(audio_codes.items.len / 8);
-        log.info("Detokenizing {} audio code frames...", .{num_frames});
-
-        // Recompile detokenizer only if actual code frames exceed the pre-compiled max.
-        if (num_frames > model.detok_num_code_frames) {
-            log.info("Recompiling detokenizer for {} code frames (pre-compiled for {})...", .{ num_frames, model.detok_num_code_frames });
-            var recompile_progress = std.Progress.start(io, .{});
-            defer recompile_progress.end();
-            const result = try model_mod.compileDetokenizer(
-                allocator, io, @constCast(platform), model.detokenizer,
-                num_frames, &.{model.sharding}, &recompile_progress,
-            );
-            model.detok_exe.deinit();
-            model.detok_exe = result.exe;
-            model.detok_cache_template = result.cache;
-            model.detok_attn_meta_template = result.attn_meta;
-            model.detok_num_code_frames = num_frames;
-        }
-
-        // Initialize detokenizer cache for this run.
-        var detok_cache = try model.detok_cache_template.initBuffers(allocator, io, platform, model.sharding);
-        defer backbone_mod.Cache.deinitBuffers(&detok_cache);
-        var detok_attn_meta = try model.detok_attn_meta_template.initBuffer(io, platform, model.sharding);
-        defer attention.Metadata.deinitBuffer(&detok_attn_meta);
-
-        // Prepare codes buffer: transpose from interleaved to (codebook, seq) layout.
-        // Pad to compiled size if actual frames < pre-compiled max.
-        const padded_frames = model.detok_num_code_frames;
-        const codes_data = try allocator.alloc(u32, 8 * padded_frames);
-        defer allocator.free(codes_data);
-        @memset(codes_data, 0);
-        for (0..num_frames) |f| {
-            for (0..8) |c| {
-                codes_data[c * padded_frames + f] = audio_codes.items[f * 8 + c];
-            }
-        }
-        const codes_shape: zml.Shape = .init(.{ .batch = 1, .codebook = 8, .seq = padded_frames }, .u32);
-        var codes_buf: zml.Buffer = try .fromBytes(io, platform, codes_shape, model.sharding, std.mem.sliceAsBytes(codes_data));
-        defer codes_buf.deinit();
-
-        // Run detokenizer.
-        log.info("Running detokenizer...", .{});
-        var frames_buf: zml.Buffer = undefined;
-        {
-            var ea = try model.detok_exe.args(allocator);
-            defer ea.deinit(allocator);
-            var er = try model.detok_exe.results(allocator);
-            defer er.deinit(allocator);
-            ea.set(.{ &model.detok_weights, &codes_buf, &detok_cache, &detok_attn_meta });
-            model.detok_exe.call(ea, &er);
-
-            const Result = struct { zml.Buffer, zml.Bufferized(backbone_mod.Cache) };
-            var res = er.get(Result);
-            frames_buf = res[0];
-            backbone_mod.replaceCacheBuffers(&detok_cache, &res[1]);
-        }
-        defer frames_buf.deinit();
-
-        // Read windowed frames back to host.
-        const frames_slice: zml.Slice = try .alloc(allocator, frames_buf.shape());
-        defer frames_slice.free(allocator);
-        try frames_buf.toSlice(io, frames_slice);
-        const frames_data = frames_slice.items(f32);
-
-        // Read Hann window for overlap-add COLA normalization.
-        const window_shape: zml.Shape = .init(.{ .out = detokenizer_mod.n_fft }, .f32);
-        const window_slice: zml.Slice = try .alloc(allocator, window_shape);
-        defer window_slice.free(allocator);
-        try model.detok_weights.istft_window.toSlice(io, window_slice);
-        const hann_window = window_slice.items(f32);
-
-        // Host-side overlap-add.
-        const upsampled_frames = num_frames * detokenizer_mod.upsample_factor;
-        log.info("Running overlap-add ({} frames)...", .{upsampled_frames});
-        const samples = try detokenizer_mod.overlapAddHost(allocator, frames_data, upsampled_frames, hann_window);
-        defer allocator.free(samples);
-
-        log.info("Generated {} audio samples ({d:.2}s at 24kHz).", .{ samples.len, @as(f64, @floatFromInt(samples.len)) / 24000.0 });
-
-        try audio.writeWav(io, output_path, samples, 24000);
-        log.info("Written to {s}", .{output_path});
-    } else {
+    if (audio_codes.items.len == 0) {
         log.info("No audio codes generated.", .{});
+        return .{ .samples = &.{}, .sample_rate = 24000 };
     }
 
+    const num_frames: u32 = @intCast(audio_codes.items.len / 8);
+    log.info("Detokenizing {} audio code frames...", .{num_frames});
+
+    // Recompile detokenizer only if actual code frames exceed the pre-compiled max.
+    if (num_frames > model.detok_num_code_frames) {
+        log.info("Recompiling detokenizer for {} code frames (pre-compiled for {})...", .{ num_frames, model.detok_num_code_frames });
+        var recompile_progress = std.Progress.start(io, .{});
+        defer recompile_progress.end();
+        const result = try model_mod.compileDetokenizer(
+            allocator, io, @constCast(platform), model.detokenizer,
+            num_frames, &.{model.sharding}, &recompile_progress,
+        );
+        model.detok_exe.deinit();
+        model.detok_exe = result.exe;
+        model.detok_cache_template = result.cache;
+        model.detok_attn_meta_template = result.attn_meta;
+        model.detok_num_code_frames = num_frames;
+    }
+
+    // Initialize detokenizer cache for this run.
+    var detok_cache = try model.detok_cache_template.initBuffers(allocator, io, platform, model.sharding);
+    defer backbone_mod.Cache.deinitBuffers(&detok_cache);
+    var detok_attn_meta = try model.detok_attn_meta_template.initBuffer(io, platform, model.sharding);
+    defer attention.Metadata.deinitBuffer(&detok_attn_meta);
+
+    // Prepare codes buffer: transpose from interleaved to (codebook, seq) layout.
+    // Pad to compiled size if actual frames < pre-compiled max.
+    const padded_frames = model.detok_num_code_frames;
+    const codes_data = try allocator.alloc(u32, 8 * padded_frames);
+    defer allocator.free(codes_data);
+    @memset(codes_data, 0);
+    for (0..num_frames) |f| {
+        for (0..8) |c| {
+            codes_data[c * padded_frames + f] = audio_codes.items[f * 8 + c];
+        }
+    }
+    const codes_shape: zml.Shape = .init(.{ .batch = 1, .codebook = 8, .seq = padded_frames }, .u32);
+    var codes_buf: zml.Buffer = try .fromBytes(io, platform, codes_shape, model.sharding, std.mem.sliceAsBytes(codes_data));
+    defer codes_buf.deinit();
+
+    // Run detokenizer.
+    log.info("Running detokenizer...", .{});
+    var frames_buf: zml.Buffer = undefined;
+    {
+        var ea = try model.detok_exe.args(allocator);
+        defer ea.deinit(allocator);
+        var er = try model.detok_exe.results(allocator);
+        defer er.deinit(allocator);
+        ea.set(.{ &model.detok_weights, &codes_buf, &detok_cache, &detok_attn_meta });
+        model.detok_exe.call(ea, &er);
+
+        const Result = struct { zml.Buffer, zml.Bufferized(backbone_mod.Cache) };
+        var res = er.get(Result);
+        frames_buf = res[0];
+        backbone_mod.replaceCacheBuffers(&detok_cache, &res[1]);
+    }
+    defer frames_buf.deinit();
+
+    // Read windowed frames back to host.
+    const frames_slice: zml.Slice = try .alloc(allocator, frames_buf.shape());
+    defer frames_slice.free(allocator);
+    try frames_buf.toSlice(io, frames_slice);
+    const frames_f32 = frames_slice.items(f32);
+
+    // Read Hann window for overlap-add COLA normalization.
+    const window_shape: zml.Shape = .init(.{ .out = detokenizer_mod.n_fft }, .f32);
+    const window_slice: zml.Slice = try .alloc(allocator, window_shape);
+    defer window_slice.free(allocator);
+    try model.detok_weights.istft_window.toSlice(io, window_slice);
+    const hann_window = window_slice.items(f32);
+
+    // Host-side overlap-add.
+    const upsampled_frames = num_frames * detokenizer_mod.upsample_factor;
+    log.info("Running overlap-add ({} frames)...", .{upsampled_frames});
+    const samples = try detokenizer_mod.overlapAddHost(allocator, frames_f32, upsampled_frames, hann_window);
+
+    log.info("Generated {} audio samples ({d:.2}s at 24kHz).", .{ samples.len, @as(f64, @floatFromInt(samples.len)) / 24000.0 });
     log.info("TTS complete.", .{});
+
+    return .{ .samples = samples, .sample_rate = 24000 };
 }
 
 // --- STT Pipeline ---
@@ -307,16 +313,12 @@ pub fn runStt(
     allocator: std.mem.Allocator,
     io: std.Io,
     platform: *const zml.Platform,
-    input_path: []const u8,
+    wav: audio.WavData,
     max_tokens: u32,
     tokenizer: zml.tokenizer.Tokenizer,
-) !void {
-    log.info("STT input: {s}", .{input_path});
+) !SttResult {
 
-    // Step 1: Read and resample WAV to 16kHz.
-    var wav = try audio.readWav(allocator, io, input_path);
-    defer wav.deinit();
-    log.info("Read WAV: {} samples at {} Hz", .{ wav.samples.len, wav.sample_rate });
+    log.info("STT input: {} samples at {} Hz", .{ wav.samples.len, wav.sample_rate });
 
     const samples_16k = if (wav.sample_rate != 16000) b: {
         const resampled = try audio.resample(allocator, wav.samples, wav.sample_rate, 16000);
@@ -386,7 +388,7 @@ pub fn runStt(
 
     if (total_prompt_len > model.seqlen) {
         log.err("Prompt too long: {} > seqlen {}", .{ total_prompt_len, model.seqlen });
-        return;
+        return error.PromptTooLong;
     }
 
     // Step 5: Prefill backbone with text prefix tokens.
@@ -485,7 +487,6 @@ pub fn runStt(
     defer tokenizer_decoder.deinit();
 
     var transcript = std.ArrayList(u8).empty;
-    defer transcript.deinit(allocator);
 
     const im_end_token = tokenizer.tokenToId("<|im_end|>") orelse 7;
     var generated: u32 = 0;
@@ -505,6 +506,8 @@ pub fn runStt(
     }
 
     log.info("Transcription ({} tokens): \"{s}\"", .{ generated, transcript.items });
+
+    return .{ .text = try transcript.toOwnedSlice(allocator) };
 }
 
 // --- Decode step helpers ---

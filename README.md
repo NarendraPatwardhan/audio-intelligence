@@ -17,6 +17,7 @@ STT: WAV → mel spectrogram → conformer encoder → LFM2 backbone → LM head
 | Module | Purpose |
 |---|---|
 | `main.zig` | CLI entry point, argument parsing, platform init |
+| `server.zig` | HTTP server with OpenAI-compatible Audio API |
 | `model.zig` | Model struct — kernel compilation, weight loading, runtime state |
 | `pipeline.zig` | TTS and STT inference pipelines |
 | `backbone.zig` | LFM2 transformer backbone (shared by main model and detokenizer) |
@@ -24,7 +25,7 @@ STT: WAV → mel spectrogram → conformer encoder → LFM2 backbone → LM head
 | `depthformer.zig` | 6-layer transformer for generating 8 audio codebooks per timestep |
 | `detokenizer.zig` | Audio codes → windowed time frames via LFM2 backbone + IRFFT |
 | `layers.zig` | Shared primitives (Linear, RmsNorm, TokenEmbedding, etc.) |
-| `audio.zig` | WAV I/O, mel spectrogram, resampling |
+| `audio.zig` | WAV I/O, mel spectrogram, resampling, in-memory encoding/decoding |
 | `config.zig` | HuggingFace config.json parsing |
 
 ## Prerequisites
@@ -61,9 +62,74 @@ The `--@zml//platforms:cuda` flag is a Bazel build setting that targets CUDA. Om
 | `--seed` | 42 | RNG seed for sampling |
 | `--backend` | auto | Attention backend (`vanilla`, `cuda_fa2`, `cuda_fa3`) |
 
-## Docker
+## Server
 
-Build an OCI container image with CUDA support:
+The server binary exposes TTS and STT as REST endpoints, inspired by the OpenAI Audio API. It pre-initializes a pool of model instances at startup and routes requests to available workers.
+
+```bash
+bazel run //:audio-intelligence-server --@zml//platforms:cuda -- \
+  --model=/path/to/model --port=8080
+```
+
+### Server options
+
+| Flag | Default | Description |
+|---|---|---|
+| `--model` | `hf://LiquidAI/LFM2.5-Audio-1.5B` | HuggingFace repo or local path |
+| `--host` | `0.0.0.0` | Listen address |
+| `--port` | `8080` | Listen port |
+| `--workers` | `1` | Number of model instances in the pool |
+| `--seqlen` | `2048` | Backbone sequence length |
+| `--seed` | `42` | RNG seed |
+| `--backend` | auto | Attention backend (`vanilla`, `cuda_fa2`, `cuda_fa3`) |
+
+### API endpoints
+
+#### `GET /health`
+
+```bash
+curl http://localhost:8080/health
+# {"status":"ok","workers":{"total":1,"available":1}}
+```
+
+#### `GET /v1/models`
+
+```bash
+curl http://localhost:8080/v1/models
+# {"data":[{"id":"lfm2.5-audio-1.5b","object":"model","owned_by":"liquidai"}]}
+```
+
+#### `POST /v1/audio/speech` — Text-to-Speech
+
+Request JSON with `input` (required) and optional `voice`, `max_tokens`. Returns `audio/wav`.
+
+```bash
+curl -X POST http://localhost:8080/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"input": "Hello, how are you?"}' \
+  --output output.wav
+```
+
+#### `POST /v1/audio/transcriptions` — Speech-to-Text
+
+Accepts raw `audio/wav` body or `multipart/form-data` with a `file` field. Returns JSON.
+
+```bash
+# Raw WAV body
+curl -X POST http://localhost:8080/v1/audio/transcriptions \
+  -H "Content-Type: audio/wav" \
+  --data-binary @output.wav
+# {"text":"Hello, how are you?"}
+
+# Multipart form-data (OpenAI-compatible)
+curl -X POST http://localhost:8080/v1/audio/transcriptions \
+  -F file=@output.wav
+# {"text":"Hello, how are you?"}
+```
+
+### Docker
+
+Build an OCI container image:
 
 ```bash
 # Build
@@ -73,25 +139,16 @@ bazel build //:build-oci-image --@zml//platforms:cuda
 bazel run //:load-oci-image --@zml//platforms:cuda
 ```
 
-Run the container (mount model weights and an output directory):
+Run the container:
 
 ```bash
-# TTS
-docker run --gpus all \
-  -v /path/to/model:/model -v /path/to/output:/output \
+docker run --gpus all -p 8080:8080 \
+  -v /path/to/model:/model \
   audio-intelligence:latest \
-  --mode=tts --input="Hello, how are you?" --output=/output/output.wav \
-  --model=/model
-
-# STT
-docker run --gpus all \
-  -v /path/to/model:/model -v /path/to/output:/output \
-  audio-intelligence:latest \
-  --mode=stt --input=/output/output.wav \
   --model=/model
 ```
 
-The image uses [distroless/cc-debian12](https://github.com/GoogleContainerTools/distroless) as the base and compresses the binary layer with zstd level 19.
+The image runs the server binary and uses [distroless/cc-debian12](https://github.com/GoogleContainerTools/distroless) as the base, compressed with zstd level 19.
 
 ## Tested with
 
@@ -114,9 +171,14 @@ bazel run //:audio-intelligence --@zml//platforms:cuda -- \
   --model=/tmp/lfm-model \
   --backend=vanilla \
   --seqlen=256
-```
 
-The image uses [distroless/cc-debian12](https://github.com/GoogleContainerTools/distroless) as the base and compresses the binary layer with zstd level 19.
+# Server
+bazel run //:audio-intelligence-server --@zml//platforms:cuda -- \
+  --model=/tmp/lfm-model \
+  --port=8090 \
+  --backend=vanilla \
+  --seqlen=256
+```
 
 ## Using zml externally
 
